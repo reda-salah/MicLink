@@ -26,7 +26,7 @@ namespace MicLinkHelper
     internal static class AppConfig
     {
         // Replaced at build time by build.bat if MICLINK_APP_URL is set.
-        public const string DefaultAppUrl = "https://ais-pre-a7agkktwyoxpginfwqfwbq-123030972346.europe-west2.run.app/desktop";
+        public const string DefaultAppUrl = "https://miclink-app.pages.dev";
     }
 
     internal sealed class AudioSnapshot
