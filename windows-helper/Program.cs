@@ -139,8 +139,10 @@ namespace MicLinkHelper
                         bool isVbAudio =
                             subject.Contains("vb-audio") ||
                             subject.Contains("vincent burel") ||
+                            subject.Contains("burel vincent") ||
                             simpleName.Contains("vb-audio") ||
-                            simpleName.Contains("vincent burel");
+                            simpleName.Contains("vincent burel") ||
+                            simpleName.Contains("burel vincent");
 
                         if (!isVbAudio)
                         {
