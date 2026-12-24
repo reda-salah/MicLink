@@ -162,6 +162,7 @@ export function DesktopPage() {
 
   const [metrics, setMetrics] = useState<WebRTCMetrics>(EMPTY_METRICS);
   const [connectedSince, setConnectedSince] = useState<number | null>(null);
+  const [showFullUrl, setShowFullUrl] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [countdownText, setCountdownText] = useState('—');
   const [copied, setCopied] = useState(false);
@@ -202,6 +203,11 @@ export function DesktopPage() {
     if (!session) return '';
     return session.connectUrl;
   }, [session]);
+
+  const maskedConnectUrl = useMemo(() => {
+  if (!connectUrl) return '';
+  return connectUrl.replace(/([?&]token=)[^&]+/, '$1••••••');
+  }, [connectUrl]);
 
   const isDesktopCompanion = Boolean(
     typeof window !== 'undefined' && window.miclinkDesktop?.isDesktopApp
@@ -1396,10 +1402,17 @@ export function DesktopPage() {
                             type="text"
                             dir="ltr"
                             readOnly
-                            value={connectUrl}
+                            value={showFullUrl ? connectUrl : maskedConnectUrl}
                             onFocus={(e) => e.currentTarget.select()}
                             className="flex-1 min-w-0 px-3.5 py-2.5 rounded-lg bg-white border border-[#E5E2DA] text-[#334155] dark:bg-[#121416] dark:border-[#1E2226] text-xs font-mono dark:text-[#CBD5E1] focus:border-[#16A34A] dark:focus:border-[#22C55E] focus:outline-none"
                           />
+                          <button
+                          type="button"
+                          onClick={() => setShowFullUrl((prev) => !prev)}
+                          className="inline-flex items-center px-3 py-2.5 rounded-lg bg-white border border-[#E5E2DA] text-[#171B1E] hover:border-[#16A34A]/60 dark:bg-[#181B1F] dark:border-[#2A3036] text-xs font-medium dark:text-[#F1F5F9] dark:hover:border-[#22C55E]/60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                          >
+                          {showFullUrl ? 'Hide' : 'Show'}
+                          </button>
                           <button
                             type="button"
                             onClick={handleCopyLink}
@@ -1429,7 +1442,18 @@ export function DesktopPage() {
                 <div className="lg:col-span-5 xl:col-span-4 rounded-xl bg-white border border-[#E5E2DA] dark:bg-[#121416] dark:border-[#1E2226] p-6 flex flex-col items-center justify-center gap-4 shadow-sm dark:shadow-none">
                   {session ? (
                     <>
-                      <QrCodePlate url={connectUrl} sessionId={session.sessionId} />
+                      {connectedSince !== null ? (
+                        <div className="w-full py-10 px-4 rounded-lg border border-dashed border-[#E5E2DA] dark:border-[#2A3036] text-center space-y-2">
+                          <div className="text-sm font-medium text-[#171B1E] dark:text-[#F1F5F9]">
+                            Phone connected
+                          </div>
+                          <div className="text-xs text-[#525B63] dark:text-[#94A3B8]">
+                            QR code is hidden for privacy while streaming.
+                          </div>
+                        </div>
+                      ) : (
+                        <QrCodePlate url={connectUrl} sessionId={session.sessionId} />
+                      )}
                       <div className="text-center space-y-1">
                         <div className="text-xs text-[#525B63] dark:text-[#94A3B8]">
                           {t.sessionIdLabel}
