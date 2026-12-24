@@ -123,7 +123,7 @@ function loadStoredAudioPrefs(): StoredAudioPrefs {
 }
 
 export function DesktopPage() {
-  const { theme, toggleTheme, toggleLang, t } = usePreferences();
+  const { lang, theme, toggleTheme, toggleLang, t } = usePreferences();
   const initialPrefs = useMemo(() => loadStoredAudioPrefs(), []);
   const [activeTab, setActiveTab] = useState<DesktopTab>('session');
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -271,6 +271,16 @@ export function DesktopPage() {
   );
 
   const vbCableDetected = Boolean(virtualMicOutputDevice);
+
+  const selectedOutputDevice = useMemo(
+    () => outputDevices.find((d) => d.deviceId === selectedSinkId) ?? null,
+    [outputDevices, selectedSinkId]
+  );
+
+  const isSelectedOutputVirtualCable = useMemo(
+    () => /cable|vb-audio/i.test(selectedOutputDevice?.label || ''),
+    [selectedOutputDevice]
+  );
 
   const deviceLabelsHidden = useMemo(() => {
     if (vbCableDetected) return false;
@@ -1570,6 +1580,27 @@ export function DesktopPage() {
     }
   };
 
+  // Warn before accidentally refreshing or closing the tab during an active session
+  const hasActiveSession =
+    Boolean(session) &&
+    (lifecycle === 'waiting' ||
+      lifecycle === 'peer_joined' ||
+      lifecycle === 'connecting' ||
+      lifecycle === 'connected' ||
+      lifecycle === 'reconnecting');
+
+  useEffect(() => {
+    if (!hasActiveSession) return undefined;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [hasActiveSession]);
+
   // Push remote audio processing change to mobile mic
   const updateProcessing = (patch: Partial<AudioProcessingSettings>) => {
     setProcessing((prev) => {
@@ -2272,6 +2303,31 @@ export function DesktopPage() {
                   ) : (
                     <p className="text-xs text-[#64748B]">{t.selectCableHint}</p>
                   )}
+
+                  {/* Test sound button + routing helper text */}
+                  <div className="pt-2 space-y-1.5">
+                    <button
+                      type="button"
+                      onClick={handleToggleSyntheticTest}
+                      className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
+                        testRunning
+                          ? 'bg-[#FEE2E2] border border-[#FECACA] text-[#B91C1C] dark:bg-[#1F1213] dark:border-[#7F1D1D] dark:text-[#FCA5A5]'
+                          : 'bg-white border border-[#E5E2DA] text-[#171B1E] hover:border-[#16A34A]/60 dark:bg-[#121416] dark:border-[#2A3036] dark:text-[#F1F5F9] dark:hover:border-[#22C55E]/60'
+                      }`}
+                    >
+                      <Volume2 className="w-3.5 h-3.5" />
+                      {testRunning ? t.stopTestSound : t.playTestSound}
+                    </button>
+                    <p className="text-xs text-[#64748B] leading-relaxed">
+                      {isSelectedOutputVirtualCable
+                        ? lang === 'ar'
+                          ? 'مسمعتش صوت في السبيكر؟ يبقى شغّال صح ورايح للمايك. لو سمعت صوت يبقى في مشكلة في التوجيه.'
+                          : "No sound from your speakers? Good — audio is routing straight to the virtual mic. If you hear it, routing isn't working."
+                        : lang === 'ar'
+                          ? 'المفروض تسمع نغمة الاختبار من مخرج الصوت المختار.'
+                          : 'You should hear the test tone on your selected output device.'}
+                    </p>
+                  </div>
                 </div>
 
                 {/* Output volume */}
@@ -2321,6 +2377,17 @@ export function DesktopPage() {
                   <p className="text-xs text-[#64748B]">{t.volumeHint}</p>
                 </div>
               </div>
+
+              {testRunning && lifecycle !== 'connected' && (
+                <div className="rounded-xl bg-white border border-[#E5E2DA] dark:bg-[#121416] dark:border-[#1E2226] p-5">
+                  <AudioMeter
+                    stream={testStream}
+                    muted={outputMuted}
+                    compact
+                    label={t.meterTestSound}
+                  />
+                </div>
+              )}
 
               {/* Compact VB-CABLE Readiness Strip */}
               <div className="pt-4 border-t border-[#E5E2DA] dark:border-[#1E2226] space-y-1.5">
@@ -2408,21 +2475,8 @@ export function DesktopPage() {
                 {advancedOpen && (
                   <div className="space-y-8 pt-2">
                     {/* Quick utility actions */}
-                    <div className="flex flex-wrap items-center gap-3">
-                      <button
-                        type="button"
-                        onClick={handleToggleSyntheticTest}
-                        className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap ${
-                          testRunning
-                            ? 'bg-[#FEE2E2] border border-[#FECACA] text-[#B91C1C] dark:bg-[#1F1213] dark:border-[#7F1D1D] dark:text-[#FCA5A5]'
-                            : 'bg-white border border-[#E5E2DA] text-[#171B1E] hover:border-[#16A34A]/60 dark:bg-[#121416] dark:border-[#2A3036] dark:text-[#F1F5F9] dark:hover:border-[#22C55E]/60'
-                        }`}
-                      >
-                        <Volume2 className="w-3.5 h-3.5" />
-                        {testRunning ? t.stopTestSound : t.playTestSound}
-                      </button>
-
-                      {session && (
+                    {session && (
+                      <div className="flex flex-wrap items-center gap-3">
                         <button
                           type="button"
                           onClick={handleRegenerateSession}
@@ -2432,17 +2486,6 @@ export function DesktopPage() {
                           <RefreshCw className="w-3.5 h-3.5" />
                           {t.regenerateQr}
                         </button>
-                      )}
-                    </div>
-
-                    {testRunning && lifecycle !== 'connected' && (
-                      <div className="rounded-xl bg-white border border-[#E5E2DA] dark:bg-[#121416] dark:border-[#1E2226] p-5">
-                        <AudioMeter
-                          stream={testStream}
-                          muted={outputMuted}
-                          compact
-                          label={t.meterTestSound}
-                        />
                       </div>
                     )}
 
