@@ -1,4 +1,5 @@
 import { getApp, getApps, initializeApp, type FirebaseApp } from 'firebase/app';
+import { getAuth, signInAnonymously, type Auth, type User } from 'firebase/auth';
 import { getDatabase, type Database } from 'firebase/database';
 
 export const firebaseConfig = {
@@ -24,7 +25,9 @@ export function getMissingFirebaseEnvVars(): string[] {
 export const isFirebaseConfigured = getMissingFirebaseEnvVars().length === 0;
 
 let cachedApp: FirebaseApp | null = null;
+let cachedAuth: Auth | null = null;
 let cachedDb: Database | null = null;
+let pendingAnonSignIn: Promise<User> | null = null;
 
 export function getFirebaseApp(): FirebaseApp {
   if (cachedApp) return cachedApp;
@@ -36,6 +39,27 @@ export function getFirebaseApp(): FirebaseApp {
   }
   cachedApp = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
   return cachedApp;
+}
+
+export function getFirebaseAuth(): Auth {
+  if (cachedAuth) return cachedAuth;
+  cachedAuth = getAuth(getFirebaseApp());
+  return cachedAuth;
+}
+
+export function ensureAnonymousAuth(): Promise<User> {
+  const auth = getFirebaseAuth();
+  if (auth.currentUser) {
+    return Promise.resolve(auth.currentUser);
+  }
+  if (!pendingAnonSignIn) {
+    pendingAnonSignIn = signInAnonymously(auth)
+      .then((cred) => cred.user)
+      .finally(() => {
+        pendingAnonSignIn = null;
+      });
+  }
+  return pendingAnonSignIn;
 }
 
 export function getFirebaseDatabase(): Database {

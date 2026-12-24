@@ -20,8 +20,13 @@ import type {
   PeerRole,
   SignalingMessage,
 } from '../types/miclink.ts';
-import { isValidRoomId, normalizeRoomId, safeTokenEqual } from './api.ts';
-import { getFirebaseDatabase } from './firebase.ts';
+import {
+  buildRoomPath,
+  isValidRoomId,
+  isValidRoomSecret,
+  normalizeRoomId,
+} from './api.ts';
+import { ensureAnonymousAuth, getFirebaseDatabase } from './firebase.ts';
 
 export type SignalingStatus = 'idle' | 'connecting' | 'open' | 'reconnecting' | 'closed' | 'error';
 
@@ -29,13 +34,14 @@ export interface SignalingClientOptions {
   sessionId: string;
   role: PeerRole;
   token: string;
+  secret?: string;
   onMessage: (message: SignalingMessage) => void;
   onStatusChange: (status: SignalingStatus, detail?: string) => void;
   maxReconnectAttempts?: number;
 }
 
 interface StoredMeta {
-  mobileToken?: string;
+  hostUid?: string;
   expiresAt?: number;
   ended?: boolean;
   endedReason?: string | null;
@@ -48,7 +54,7 @@ interface StoredSdpPayload {
 
 interface StoredMobileNode {
   online?: boolean;
-  token?: string;
+  uid?: string;
   clientId?: string;
   device?: PeerDeviceInfo;
   audioState?: {
@@ -134,10 +140,12 @@ function nextNonce(): number {
 export class SignalingClient {
   private readonly options: SignalingClientOptions;
   private readonly roomId: string;
+  private readonly roomSecret: string;
   private readonly clientId: string;
 
   private db: Database | null = null;
   private roomRef: DatabaseReference | null = null;
+  private authUid: string | null = null;
   private unsubscribers: Array<() => void> = [];
   private expiryTimer: number | null = null;
 
@@ -159,6 +167,7 @@ export class SignalingClient {
   constructor(options: SignalingClientOptions) {
     this.options = options;
     this.roomId = normalizeRoomId(options.sessionId);
+    this.roomSecret = options.secret || options.token;
     this.clientId = generateClientId();
   }
 
@@ -169,30 +178,28 @@ export class SignalingClient {
       this.options.onStatusChange('error', 'Invalid session ID.');
       return;
     }
-
-    let db: Database;
-    try {
-      db = getFirebaseDatabase();
-    } catch (err) {
+    if (!isValidRoomSecret(this.roomSecret)) {
       this.closedByUser = true;
-      this.options.onStatusChange(
-        'error',
-        err instanceof Error ? err.message : 'Firebase is not configured.'
-      );
+      this.options.onStatusChange('error', 'Invalid session token.');
       return;
     }
 
-    this.db = db;
-    this.roomRef = ref(db, `rooms/${this.roomId}`);
     this.options.onStatusChange('connecting');
-
     void this.attach();
   }
 
   private async attach(): Promise<void> {
-    if (!this.db || !this.roomRef || this.closedByUser) return;
+    if (this.closedByUser) return;
 
     try {
+      const user = await ensureAnonymousAuth();
+      if (this.closedByUser) return;
+
+      const db = getFirebaseDatabase();
+      this.authUid = user.uid;
+      this.db = db;
+      this.roomRef = ref(db, buildRoomPath(this.roomId, this.roomSecret));
+
       const initialSnap = await get(this.roomRef);
       if (this.closedByUser) return;
 
@@ -208,10 +215,18 @@ export class SignalingClient {
       }
 
       if (typeof meta.expiresAt === 'number' && Date.now() >= meta.expiresAt) {
-        if (this.options.role === 'desktop') {
+        if (this.options.role === 'desktop' && meta.hostUid === user.uid) {
           await remove(this.roomRef).catch(() => {});
         }
         this.terminateWithMessage({ type: 'session:expired' }, 'Session expired.');
+        return;
+      }
+
+      if (this.options.role === 'desktop' && meta.hostUid !== user.uid) {
+        this.terminateWithMessage(
+          { type: 'error', code: 'UNAUTHORIZED', message: 'Unauthorized desktop host.' },
+          'Unauthorized desktop host.'
+        );
         return;
       }
 
@@ -219,22 +234,17 @@ export class SignalingClient {
       this.scheduleExpiry(meta.expiresAt);
 
       if (this.options.role === 'mobile') {
-        if (!safeTokenEqual(this.options.token, meta.mobileToken)) {
-          this.terminateWithMessage(
-            { type: 'error', code: 'UNAUTHORIZED', message: 'Invalid session token.' },
-            'Invalid session token.'
-          );
-          return;
-        }
-
         const mobileRef = child(this.roomRef, 'mobile');
         const claim = await runTransaction(mobileRef, (current: StoredMobileNode | null) => {
+          if (current && current.online && current.uid && current.uid !== user.uid) {
+            return; // Abort: slot already occupied by another mobile user
+          }
           if (current && current.online && current.clientId && current.clientId !== this.clientId) {
-            return; // Abort: slot already occupied by another mobile device
+            return; // Abort: slot already occupied by another tab
           }
           return {
             online: true,
-            token: this.options.token,
+            uid: user.uid,
             clientId: this.clientId,
             device: current?.device ?? null,
             audioState: current?.audioState ?? null,
@@ -324,7 +334,7 @@ export class SignalingClient {
       if (isOnline) {
         hasConnectedOnce = true;
         this.connected = true;
-        if (this.roomRef) {
+        if (this.roomRef && this.authUid) {
           if (this.options.role === 'desktop') {
             void onDisconnect(this.roomRef).remove().catch(() => {});
             void update(child(this.roomRef, 'desktop'), {
@@ -333,11 +343,13 @@ export class SignalingClient {
             }).catch(() => {});
           } else {
             const mobileRef = child(this.roomRef, 'mobile');
-            void onDisconnect(mobileRef).remove().catch(() => {});
             void update(mobileRef, {
               online: true,
+              uid: this.authUid,
+              clientId: this.clientId,
               updatedAt: Date.now(),
             }).catch(() => {});
+            void onDisconnect(mobileRef).remove().catch(() => {});
           }
         }
         if (this.readyForSending) {
@@ -355,46 +367,45 @@ export class SignalingClient {
   private subscribeToMeta(): void {
     if (!this.roomRef) return;
     const metaRef = child(this.roomRef, 'meta');
-    const unsub = onValue(metaRef, (snap) => {
-      if (this.closedByUser) return;
-      const meta = (snap.val() || null) as StoredMeta | null;
+    const unsub = onValue(
+      metaRef,
+      (snap) => {
+        if (this.closedByUser) return;
+        const meta = (snap.val() || null) as StoredMeta | null;
 
-      if (!meta) {
-        if (this.sawMetaOnce) {
+        if (!meta) {
+          if (this.sawMetaOnce) {
+            this.terminateWithMessage(
+              { type: 'session:ended', reason: 'The session was closed by the desktop host.' },
+              'Session ended.'
+            );
+          }
+          return;
+        }
+
+        this.sawMetaOnce = true;
+        this.scheduleExpiry(meta.expiresAt);
+
+        if (meta.ended) {
           this.terminateWithMessage(
-            { type: 'session:ended', reason: 'The session was closed by the desktop host.' },
+            { type: 'session:ended', reason: meta.endedReason || 'Session ended by desktop host.' },
             'Session ended.'
           );
+          return;
         }
-        return;
-      }
 
-      this.sawMetaOnce = true;
-      this.scheduleExpiry(meta.expiresAt);
-
-      if (meta.ended) {
+        if (typeof meta.expiresAt === 'number' && Date.now() >= meta.expiresAt) {
+          this.terminateWithMessage({ type: 'session:expired' }, 'Session expired.');
+        }
+      },
+      () => {
+        if (this.closedByUser) return;
         this.terminateWithMessage(
-          { type: 'session:ended', reason: meta.endedReason || 'Session ended by desktop host.' },
+          { type: 'session:ended', reason: 'The session was closed or expired.' },
           'Session ended.'
         );
-        return;
       }
-
-      if (typeof meta.expiresAt === 'number' && Date.now() >= meta.expiresAt) {
-        this.terminateWithMessage({ type: 'session:expired' }, 'Session expired.');
-        return;
-      }
-
-      if (
-        this.options.role === 'mobile' &&
-        !safeTokenEqual(this.options.token, meta.mobileToken)
-      ) {
-        this.terminateWithMessage(
-          { type: 'session:ended', reason: 'The desktop host rotated this session link.' },
-          'Session link rotated.'
-        );
-      }
-    });
+    );
 
     this.unsubscribers.push(unsub);
   }
@@ -466,8 +477,18 @@ export class SignalingClient {
           this.initialRequestOfferHandled = true;
           return;
         }
-        if (typeof value === 'number') {
-          this.options.onMessage({ type: 'webrtc:request-offer' });
+        if (typeof value === 'number' && this.roomRef) {
+          // Host clears its own previous offer & candidates before negotiating anew
+          void update(this.roomRef, {
+            offer: null,
+            desktopCandidates: null,
+          })
+            .catch(() => {})
+            .finally(() => {
+              if (!this.closedByUser) {
+                this.options.onMessage({ type: 'webrtc:request-offer' });
+              }
+            });
         }
       })
     );
@@ -603,10 +624,9 @@ export class SignalingClient {
       switch (message.type) {
         case 'webrtc:request-offer':
           if (this.options.role !== 'mobile') return false;
+          // Mobile only clears its own nodes; host clears offer & desktopCandidates
           void update(this.roomRef, {
-            offer: null,
             answer: null,
-            desktopCandidates: null,
             mobileCandidates: null,
             requestOfferAt: nextNonce(),
           }).catch(() => {});

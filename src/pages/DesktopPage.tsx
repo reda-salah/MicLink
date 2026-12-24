@@ -893,6 +893,7 @@ export function DesktopPage() {
         sessionId: activeSession.sessionId,
         role: 'desktop',
         token: activeSession.desktopToken,
+        secret: activeSession.mobileToken,
         onMessage: (msg) => {
           void handleSignalingMessage(msg);
         },
@@ -947,6 +948,8 @@ export function DesktopPage() {
     setBusy(true);
     setErrorMsg(null);
     closePeerConnection();
+    signalingRef.current?.close();
+    signalingRef.current = null;
     try {
       const updated = await regenerateSession(
         session.sessionId,
@@ -957,6 +960,7 @@ export function DesktopPage() {
       setMobileDevice(null);
       setLifecycle('waiting');
       setStatusMessage('QR link rotated — scan the new code to reconnect');
+      connectDesktopSignaling(updated);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not regenerate session.');
     } finally {

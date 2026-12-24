@@ -12,17 +12,23 @@ import type {
   RuntimeInfoResponse,
   SessionValidationResponse,
 } from '../types/miclink.ts';
-import { getFirebaseDatabase } from './firebase.ts';
+import { ensureAnonymousAuth, getFirebaseDatabase } from './firebase.ts';
 
 const MIN_TTL_MINUTES = 5;
 const MAX_TTL_MINUTES = 240;
 const ROOM_ID_PATTERN = /^[A-Z0-9]{4,32}$/;
+const SECRET_PATTERN = /^[A-Za-z0-9_-]{32,128}$/;
 
-// Tracks desktop host tokens in memory for this browser tab (never written to Firebase RTDB)
-const localDesktopTokens = new Map<string, string>();
+interface LocalHostSession {
+  desktopToken: string;
+  secret: string;
+}
+
+// Tracks desktop host tokens and active path secrets in memory for this tab only
+const localHostSessions = new Map<string, LocalHostSession>();
 
 interface StoredRoomMeta {
-  mobileToken?: string;
+  hostUid?: string;
   createdAt?: number;
   expiresAt?: number;
   ttlMinutes?: number;
@@ -37,6 +43,7 @@ interface StoredRoomSnapshot {
   };
   mobile?: {
     online?: boolean;
+    uid?: string;
   };
 }
 
@@ -51,6 +58,14 @@ export function normalizeRoomId(raw: string): string {
 
 export function isValidRoomId(roomId: string): boolean {
   return ROOM_ID_PATTERN.test(roomId);
+}
+
+export function isValidRoomSecret(secret: string): boolean {
+  return SECRET_PATTERN.test(secret);
+}
+
+export function buildRoomPath(roomId: string, secret: string): string {
+  return `rooms/${roomId}/${secret}`;
 }
 
 export function safeTokenEqual(
@@ -153,25 +168,20 @@ export async function fetchIceConfig(): Promise<IceConfigResponse> {
 }
 
 export async function createSession(ttlMinutes: number): Promise<MicSessionResponse> {
+  const user = await ensureAnonymousAuth();
   const db = getFirebaseDatabase();
   const effectiveTtl = clampTtl(ttlMinutes);
 
-  let roomId = generateRoomId();
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const existing = await get(ref(db, `rooms/${roomId}/meta`));
-    if (!existing.exists()) break;
-    roomId = generateRoomId();
-  }
-
+  const roomId = generateRoomId();
   const desktopToken = generateToken();
   const mobileToken = generateToken();
   const createdAt = Date.now();
   const expiresAt = createdAt + effectiveTtl * 60_000;
 
-  const roomRef = ref(db, `rooms/${roomId}`);
+  const roomRef = ref(db, buildRoomPath(roomId, mobileToken));
   await set(roomRef, {
     meta: {
-      mobileToken,
+      hostUid: user.uid,
       createdAt,
       expiresAt,
       ttlMinutes: effectiveTtl,
@@ -185,7 +195,7 @@ export async function createSession(ttlMinutes: number): Promise<MicSessionRespo
 
   // Automatically remove the room if the host disconnects before explicitly ending it
   await onDisconnect(roomRef).remove().catch(() => {});
-  localDesktopTokens.set(roomId, desktopToken);
+  localHostSessions.set(roomId, { desktopToken, secret: mobileToken });
 
   return {
     sessionId: roomId,
@@ -215,19 +225,34 @@ export async function validateSessionToken(
     };
   }
 
-  if (!token) {
+  if (!isValidRoomSecret(token)) {
     return {
       valid: false,
       sessionId: roomId,
       desktopConnected: false,
       mobileOccupied: false,
       code: 'INVALID_TOKEN',
-      error: 'Missing connection token in the URL.',
+      error: 'Invalid or missing connection token in the URL.',
     };
   }
 
+  const user = await ensureAnonymousAuth();
   const db = getFirebaseDatabase();
-  const snapshot = await get(ref(db, `rooms/${roomId}`));
+
+  let snapshot;
+  try {
+    snapshot = await get(ref(db, buildRoomPath(roomId, token)));
+  } catch {
+    return {
+      valid: false,
+      sessionId: roomId,
+      desktopConnected: false,
+      mobileOccupied: false,
+      code: 'INVALID_TOKEN',
+      error: 'Invalid or expired connection token. Scan the latest QR code on the desktop.',
+    };
+  }
+
   if (!snapshot.exists()) {
     return {
       valid: false,
@@ -263,23 +288,16 @@ export async function validateSessionToken(
     };
   }
 
-  if (!safeTokenEqual(token, meta.mobileToken)) {
-    return {
-      valid: false,
-      sessionId: roomId,
-      desktopConnected: false,
-      mobileOccupied: false,
-      code: 'INVALID_TOKEN',
-      error: 'Invalid or revoked connection token. Scan the latest QR code on the desktop.',
-    };
-  }
+  const mobileOccupied =
+    Boolean(room.mobile?.online) && room.mobile?.uid !== user.uid;
 
-  const mobileOccupied = Boolean(room.mobile?.online);
   return {
     valid: true,
     sessionId: roomId,
-    createdAt: typeof meta.createdAt === 'number' ? new Date(meta.createdAt).toISOString() : undefined,
-    expiresAt: typeof meta.expiresAt === 'number' ? new Date(meta.expiresAt).toISOString() : undefined,
+    createdAt:
+      typeof meta.createdAt === 'number' ? new Date(meta.createdAt).toISOString() : undefined,
+    expiresAt:
+      typeof meta.expiresAt === 'number' ? new Date(meta.expiresAt).toISOString() : undefined,
     desktopConnected: Boolean(room.desktop?.online),
     mobileOccupied,
   };
@@ -294,43 +312,50 @@ export async function regenerateSession(
   if (!isValidRoomId(roomId)) {
     throw new Error('Invalid session ID.');
   }
-  if (!safeTokenEqual(desktopToken, localDesktopTokens.get(roomId))) {
+  const existing = localHostSessions.get(roomId);
+  if (!existing || !safeTokenEqual(desktopToken, existing.desktopToken)) {
     throw new Error('Unauthorized desktop session token.');
   }
 
+  const user = await ensureAnonymousAuth();
   const db = getFirebaseDatabase();
-  const roomRef = ref(db, `rooms/${roomId}`);
-  const metaSnap = await get(ref(db, `rooms/${roomId}/meta`));
-  const existingMeta = (metaSnap.val() || {}) as StoredRoomMeta;
+  const oldRoomRef = ref(db, buildRoomPath(roomId, existing.secret));
+
+  // Rotate the secret path: remove the old room so any old QR link/phone is immediately invalidated
+  await onDisconnect(oldRoomRef).cancel().catch(() => {});
+  await remove(oldRoomRef).catch(() => {});
 
   const effectiveTtl = clampTtl(ttlMinutes);
   const now = Date.now();
-  const createdAt = typeof existingMeta.createdAt === 'number' ? existingMeta.createdAt : now;
   const expiresAt = now + effectiveTtl * 60_000;
-  const mobileToken = generateToken();
+  const newSecret = generateToken();
+  const newRoomRef = ref(db, buildRoomPath(roomId, newSecret));
 
-  await update(roomRef, {
-    'meta/mobileToken': mobileToken,
-    'meta/ttlMinutes': effectiveTtl,
-    'meta/expiresAt': expiresAt,
-    'meta/ended': false,
-    mobile: null,
-    offer: null,
-    answer: null,
-    desktopCandidates: null,
-    mobileCandidates: null,
-    requestOfferAt: null,
-    kickedAt: now,
+  await set(newRoomRef, {
+    meta: {
+      hostUid: user.uid,
+      createdAt: now,
+      expiresAt,
+      ttlMinutes: effectiveTtl,
+      ended: false,
+    },
+    desktop: {
+      online: true,
+      updatedAt: now,
+    },
   });
+
+  await onDisconnect(newRoomRef).remove().catch(() => {});
+  localHostSessions.set(roomId, { desktopToken, secret: newSecret });
 
   return {
     sessionId: roomId,
-    mobileToken,
+    mobileToken: newSecret,
     desktopToken,
-    createdAt: new Date(createdAt).toISOString(),
+    createdAt: new Date(now).toISOString(),
     expiresAt: new Date(expiresAt).toISOString(),
     ttlMinutes: effectiveTtl,
-    connectUrl: buildConnectUrl(roomId, mobileToken),
+    connectUrl: buildConnectUrl(roomId, newSecret),
     publicUrlConfigured: true,
   };
 }
@@ -343,12 +368,14 @@ export async function kickMobilePeer(
   if (!isValidRoomId(roomId)) {
     throw new Error('Invalid session ID.');
   }
-  if (!safeTokenEqual(desktopToken, localDesktopTokens.get(roomId))) {
+  const existing = localHostSessions.get(roomId);
+  if (!existing || !safeTokenEqual(desktopToken, existing.desktopToken)) {
     throw new Error('Could not disconnect mobile device.');
   }
 
+  await ensureAnonymousAuth();
   const db = getFirebaseDatabase();
-  await update(ref(db, `rooms/${roomId}`), {
+  await update(ref(db, buildRoomPath(roomId, existing.secret)), {
     mobile: null,
     offer: null,
     answer: null,
@@ -365,12 +392,14 @@ export async function deleteSession(
 ): Promise<void> {
   const roomId = normalizeRoomId(sessionId);
   if (!isValidRoomId(roomId)) return;
-  if (!safeTokenEqual(desktopToken, localDesktopTokens.get(roomId))) return;
+  const existing = localHostSessions.get(roomId);
+  if (!existing || !safeTokenEqual(desktopToken, existing.desktopToken)) return;
 
-  localDesktopTokens.delete(roomId);
+  localHostSessions.delete(roomId);
   try {
+    await ensureAnonymousAuth();
     const db = getFirebaseDatabase();
-    const roomRef = ref(db, `rooms/${roomId}`);
+    const roomRef = ref(db, buildRoomPath(roomId, existing.secret));
     await onDisconnect(roomRef).cancel().catch(() => {});
     await remove(roomRef);
   } catch {
