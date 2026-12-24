@@ -200,6 +200,10 @@ export function DesktopPage() {
   const selectedSinkIdRef = useRef(selectedSinkId);
   const outputMutedRef = useRef(outputMuted);
   const outputVolumeRef = useRef(outputVolume);
+  const sinkReadyRef = useRef(false);
+  const devicesResolvedRef = useRef(false);
+  const refreshOutputDevicesPromiseRef = useRef<Promise<void> | null>(null);
+  const standardCableIdRef = useRef<string | null>(null);
 
   processingRef.current = processing;
   iceConfigRef.current = iceConfig;
@@ -208,6 +212,18 @@ export function DesktopPage() {
   selectedSinkIdRef.current = selectedSinkId;
   outputMutedRef.current = outputMuted;
   outputVolumeRef.current = outputVolume;
+
+  const logAudioStage = useCallback(
+    (stage: string, targetSinkId: string, audioEl: HTMLAudioElement | null) => {
+      console.info('[MicLink Audio]', {
+        stage,
+        targetSinkId,
+        actualSinkId: audioEl ? getCurrentAudioSinkId(audioEl) : '',
+        sinkReady: sinkReadyRef.current,
+      });
+    },
+    []
+  );
 
   const activePlaybackStream = testRunning ? testStream : remoteStream;
   const needsGainBoost = outputVolume > 1.01;
@@ -279,99 +295,122 @@ export function DesktopPage() {
   // Enumerate output audio devices and auto-route inside Desktop Companion
   const refreshOutputDevices = useCallback(async () => {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+      devicesResolvedRef.current = true;
       return;
     }
-    setCheckingDevices(true);
-    try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      const outputs = filterAudioOutputDevices(devices);
-      setOutputDevices(outputs);
+    const run = async () => {
+      setCheckingDevices(true);
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const outputs = filterAudioOutputDevices(devices);
+        setOutputDevices(outputs);
 
-      const nonDefault = outputs.filter((d) => d.deviceId && d.deviceId !== 'default');
-      const standardCable = nonDefault.find((d) => isStandardCableInput(d.label || ''));
-      const preferredCable =
-        standardCable ??
-        nonDefault.find((d) =>
-          /miclink.*(virtual|input|mic|cable)|cable input|vb-audio/i.test(d.label || '')
-        );
+        const nonDefault = outputs.filter((d) => d.deviceId && d.deviceId !== 'default');
+        const standardCable = nonDefault.find((d) => isStandardCableInput(d.label || ''));
+        standardCableIdRef.current = standardCable?.deviceId ?? null;
+        const preferredCable =
+          standardCable ??
+          nonDefault.find((d) =>
+            /miclink.*(virtual|input|mic|cable)|cable input|vb-audio/i.test(d.label || '')
+          );
 
-      // Handle ?autoCable=1 launch from the Windows Helper
-      if (autoCablePendingRef.current) {
-        if (preferredCable?.deviceId) {
-          autoCablePendingRef.current = false;
-          setAutoCablePending(false);
-          setAutoCableNeedsLabels(false);
-          setAutoCableNotice(true);
-          setSinkError(null);
-          setSelectedSinkId(preferredCable.deviceId);
-          if (audioElRef.current && sinkCompatSupportedRef.current) {
-            void applyOutputSinkId(audioElRef.current, preferredCable.deviceId).then((res) => {
-              if (!res.ok) {
-                setSinkRoutingFailed(true);
-                setSinkError(res.error || null);
-                setAutoplayBlocked(false);
-                if (audioElRef.current) {
-                  audioElRef.current.muted = true;
-                  audioElRef.current.volume = 0;
-                  audioElRef.current.pause();
+        // Handle ?autoCable=1 launch from the Windows Helper
+        if (autoCablePendingRef.current) {
+          if (preferredCable?.deviceId) {
+            autoCablePendingRef.current = false;
+            setAutoCablePending(false);
+            setAutoCableNeedsLabels(false);
+            setAutoCableNotice(true);
+            setSinkError(null);
+            selectedSinkIdRef.current = preferredCable.deviceId;
+            setSelectedSinkId(preferredCable.deviceId);
+            if (audioElRef.current && sinkCompatSupportedRef.current) {
+              sinkReadyRef.current = false;
+              audioElRef.current.muted = true;
+              audioElRef.current.volume = 0;
+              void applyOutputSinkId(audioElRef.current, preferredCable.deviceId).then((res) => {
+                if (!res.ok) {
+                  sinkReadyRef.current = false;
+                  setSinkRoutingFailed(true);
+                  setSinkError(res.error || null);
+                  setAutoplayBlocked(false);
+                  if (audioElRef.current) {
+                    audioElRef.current.muted = true;
+                    audioElRef.current.volume = 0;
+                    audioElRef.current.pause();
+                  }
+                } else {
+                  setSinkRoutingFailed(false);
                 }
-              } else {
-                setSinkRoutingFailed(false);
-              }
-            });
-          } else if (audioElRef.current) {
-            audioElRef.current.muted = true;
-            audioElRef.current.volume = 0;
-            audioElRef.current.pause();
-          }
-          if (typeof window !== 'undefined') {
-            const url = new URL(window.location.href);
-            if (url.searchParams.has('autoCable')) {
-              url.searchParams.delete('autoCable');
-              const cleanUrl = `${url.pathname}${url.search}${url.hash}`;
-              window.history.replaceState({}, '', cleanUrl);
+                logAudioStage('autoCable:after-setSinkId', preferredCable.deviceId, audioElRef.current);
+              });
+            } else if (audioElRef.current) {
+              sinkReadyRef.current = false;
+              audioElRef.current.muted = true;
+              audioElRef.current.volume = 0;
+              audioElRef.current.pause();
             }
+            if (typeof window !== 'undefined') {
+              const url = new URL(window.location.href);
+              if (url.searchParams.has('autoCable')) {
+                url.searchParams.delete('autoCable');
+                const cleanUrl = `${url.pathname}${url.search}${url.hash}`;
+                window.history.replaceState({}, '', cleanUrl);
+              }
+            }
+            return;
           }
-          return;
+          const labelsHidden =
+            nonDefault.length === 0 || nonDefault.every((d) => !(d.label || '').trim());
+          setAutoCableNeedsLabels(labelsHidden);
         }
-        const labelsHidden =
-          nonDefault.length === 0 || nonDefault.every((d) => !(d.label || '').trim());
-        setAutoCableNeedsLabels(labelsHidden);
-      }
 
-      setSelectedSinkId((prev) => {
+        const currentSink = selectedSinkIdRef.current || 'default';
+        let nextSink = currentSink;
         // Fall back to standard CABLE Input (or 'default') if a previously saved device is gone
-        if (prev !== 'default' && nonDefault.length > 0) {
-          const exists = nonDefault.some((d) => d.deviceId === prev);
+        if (currentSink !== 'default' && nonDefault.length > 0) {
+          const exists = nonDefault.some((d) => d.deviceId === currentSink);
           if (!exists) {
             userSelectedSinkRef.current = false;
-            return standardCable?.deviceId || 'default';
+            nextSink = standardCable?.deviceId || 'default';
           }
         }
         // Smart default: auto-select standard CABLE Input when user hasn't manually picked a device
-        if (prev === 'default' && !userSelectedSinkRef.current && standardCable?.deviceId) {
-          return standardCable.deviceId;
+        if (nextSink === 'default' && !userSelectedSinkRef.current && standardCable?.deviceId) {
+          nextSink = standardCable.deviceId;
         }
         // Inside the single-installer Windows Desktop App, automatically route
         // incoming phone audio to the bundled virtual microphone so it never
         // leaks out of laptop speakers.
         if (
-          prev === 'default' &&
+          nextSink === 'default' &&
           !userSelectedSinkRef.current &&
           typeof window !== 'undefined' &&
           window.miclinkDesktop?.isDesktopApp &&
           preferredCable?.deviceId
         ) {
-          return preferredCable.deviceId;
+          nextSink = preferredCable.deviceId;
         }
-        return prev;
-      });
-    } catch {
-      // Ignore permission/device listing errors
+        selectedSinkIdRef.current = nextSink;
+        setSelectedSinkId(nextSink);
+      } catch {
+        // Ignore permission/device listing errors
+      } finally {
+        devicesResolvedRef.current = true;
+        setCheckingDevices(false);
+      }
+    };
+
+    const promise = run();
+    refreshOutputDevicesPromiseRef.current = promise;
+    try {
+      await promise;
     } finally {
-      setCheckingDevices(false);
+      if (refreshOutputDevicesPromiseRef.current === promise) {
+        refreshOutputDevicesPromiseRef.current = null;
+      }
     }
-  }, []);
+  }, [logAudioStage]);
 
   const handleUnlockLabelsForAutoCable = useCallback(async () => {
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
@@ -462,7 +501,11 @@ export function DesktopPage() {
     };
 
     if (!activePlaybackStream) {
+      sinkReadyRef.current = false;
       cleanupGraph();
+      audioEl.muted = true;
+      audioEl.volume = 0;
+      audioEl.pause();
       audioEl.srcObject = null;
       setAutoplayBlocked(false);
       return;
@@ -471,22 +514,71 @@ export function DesktopPage() {
     let cancelled = false;
 
     const wirePlayback = async () => {
+      sinkReadyRef.current = false;
       cleanupGraph();
+
+      // Keep element detached, muted & paused while sink routing is resolved
+      audioEl.muted = true;
+      audioEl.volume = 0;
+      audioEl.pause();
+      audioEl.srcObject = null;
 
       // Never play phone audio through laptop speakers if setSinkId is unsupported.
       if (!sinkCompat.supported) {
-        audioEl.srcObject = null;
-        audioEl.muted = true;
-        audioEl.volume = 0;
-        audioEl.pause();
+        logAudioStage('wirePlayback:unsupported', selectedSinkIdRef.current || 'default', audioEl);
         if (!cancelled) setAutoplayBlocked(false);
         return;
       }
 
-      // Keep element muted & paused before assigning srcObject so audio never leaks to default speakers
-      audioEl.muted = true;
-      audioEl.pause();
+      // Wait once for initial device enumeration before auto-playing on 'default'
+      if ((selectedSinkIdRef.current || 'default') === 'default' && !devicesResolvedRef.current) {
+        logAudioStage('wirePlayback:await-devices', 'default', audioEl);
+        await (refreshOutputDevicesPromiseRef.current ?? refreshOutputDevices());
+        if (cancelled) return;
+      }
 
+      let targetSinkId = selectedSinkIdRef.current || 'default';
+      if (targetSinkId === 'default' && standardCableIdRef.current) {
+        if (!userSelectedSinkRef.current) {
+          targetSinkId = standardCableIdRef.current;
+          selectedSinkIdRef.current = targetSinkId;
+          setSelectedSinkId(targetSinkId);
+        } else {
+          // Do not unmute/play on 'default' while CABLE Input is available
+          logAudioStage('wirePlayback:blocked-default-cable-available', targetSinkId, audioEl);
+          if (!cancelled) setAutoplayBlocked(false);
+          return;
+        }
+      }
+
+      // Bind setSinkId BEFORE assigning srcObject so Chromium does not lock playback to speakers
+      logAudioStage('wirePlayback:before-setSinkId', targetSinkId, audioEl);
+      const sinkRes = await applyOutputSinkId(audioEl, targetSinkId);
+      if (cancelled) return;
+
+      if (!sinkRes.ok) {
+        if (targetSinkId !== 'default') {
+          sinkReadyRef.current = false;
+          audioEl.muted = true;
+          audioEl.volume = 0;
+          audioEl.pause();
+          audioEl.srcObject = null;
+          setSinkRoutingFailed(true);
+          setSinkError(sinkRes.error || null);
+          setAutoplayBlocked(false);
+          logAudioStage('wirePlayback:setSinkId-failed', targetSinkId, audioEl);
+          return;
+        }
+        setSinkRoutingFailed(false);
+        setSinkError(null);
+      } else {
+        setSinkRoutingFailed(false);
+        setSinkError(null);
+      }
+      logAudioStage('wirePlayback:after-setSinkId', targetSinkId, audioEl);
+
+      // Prepare stream (gain graph only when >100%) while still muted at volume 0
+      let playbackStream: MediaStream = activePlaybackStream;
       if (needsGainBoost) {
         try {
           const ctx = new AudioContext();
@@ -506,44 +598,21 @@ export function DesktopPage() {
             await ctx.resume().catch(() => {});
           }
           if (cancelled) return;
-          audioEl.srcObject = dest.stream;
-          audioEl.volume = 1;
+          playbackStream = dest.stream;
         } catch {
-          audioEl.srcObject = activePlaybackStream;
-          audioEl.volume = 0;
+          playbackStream = activePlaybackStream;
         }
-      } else {
-        audioEl.srcObject = activePlaybackStream;
-        audioEl.volume = 0;
       }
 
-      // Force-apply setSinkId on every newly attached stream immediately after srcObject assignment
-      const targetSinkId = selectedSinkIdRef.current || 'default';
-      const sinkRes = await applyOutputSinkId(audioEl, targetSinkId);
-      if (cancelled) return;
+      // Attach stream only after setSinkId completed
+      audioEl.muted = true;
+      audioEl.volume = 0;
+      audioEl.srcObject = playbackStream;
 
-      if (!sinkRes.ok) {
-        if (targetSinkId !== 'default') {
-          // Strict speaker-leak guard: if routing to a non-default device fails, stay muted & paused.
-          if (gainNodeRef.current && gainCtxRef.current) {
-            gainNodeRef.current.gain.setTargetAtTime(0, gainCtxRef.current.currentTime, 0.01);
-          }
-          audioEl.muted = true;
-          audioEl.volume = 0;
-          audioEl.pause();
-          setSinkRoutingFailed(true);
-          setSinkError(sinkRes.error || null);
-          setAutoplayBlocked(false);
-          return;
-        }
-        setSinkRoutingFailed(false);
-        setSinkError(null);
-      } else {
-        setSinkRoutingFailed(false);
-        setSinkError(null);
-      }
+      // Mark sink ready only after setSinkId succeeded and stream is attached
+      sinkReadyRef.current = true;
+      logAudioStage('wirePlayback:sink-ready', targetSinkId, audioEl);
 
-      // Restore user mute/volume state only after setSinkId completes
       const currentMuted = outputMutedRef.current;
       const currentVolume = outputVolumeRef.current;
       if (gainNodeRef.current && gainCtxRef.current) {
@@ -552,7 +621,7 @@ export function DesktopPage() {
           gainCtxRef.current.currentTime,
           0.01
         );
-        audioEl.volume = 1;
+        audioEl.volume = currentMuted ? 0 : 1;
       } else {
         audioEl.volume = currentMuted ? 0 : Math.min(1, currentVolume);
       }
@@ -564,23 +633,48 @@ export function DesktopPage() {
       } catch {
         if (!cancelled) setAutoplayBlocked(true);
       }
+      logAudioStage('wirePlayback:after-play', targetSinkId, audioEl);
 
       // Verify sinkId after play() in case the browser reset it or selectedSinkId changed mid-flight
       if (!cancelled) {
         const latestSinkId = selectedSinkIdRef.current || 'default';
         if (getCurrentAudioSinkId(audioEl) !== normalizeSinkId(latestSinkId)) {
+          sinkReadyRef.current = false;
+          audioEl.muted = true;
+          audioEl.volume = 0;
+          audioEl.pause();
+          audioEl.srcObject = null;
           const retryRes = await applyOutputSinkId(audioEl, latestSinkId);
-          if (!cancelled && !retryRes.ok && latestSinkId !== 'default') {
+          if (cancelled) return;
+          if (!retryRes.ok && latestSinkId !== 'default') {
             if (gainNodeRef.current && gainCtxRef.current) {
               gainNodeRef.current.gain.setTargetAtTime(0, gainCtxRef.current.currentTime, 0.01);
             }
-            audioEl.muted = true;
-            audioEl.volume = 0;
-            audioEl.pause();
             setSinkRoutingFailed(true);
             setSinkError(retryRes.error || null);
             setAutoplayBlocked(false);
+            logAudioStage('wirePlayback:post-play-rebind-failed', latestSinkId, audioEl);
+            return;
           }
+          audioEl.srcObject = playbackStream;
+          sinkReadyRef.current = true;
+          const retryMuted = outputMutedRef.current;
+          const retryVolume = outputVolumeRef.current;
+          if (gainNodeRef.current && gainCtxRef.current) {
+            gainNodeRef.current.gain.setTargetAtTime(
+              retryMuted ? 0 : retryVolume,
+              gainCtxRef.current.currentTime,
+              0.01
+            );
+            audioEl.volume = retryMuted ? 0 : 1;
+          } else {
+            audioEl.volume = retryMuted ? 0 : Math.min(1, retryVolume);
+          }
+          audioEl.muted = retryMuted;
+          await audioEl.play().catch(() => {
+            if (!cancelled) setAutoplayBlocked(true);
+          });
+          logAudioStage('wirePlayback:post-play-rebind', latestSinkId, audioEl);
         }
       }
     };
@@ -589,6 +683,7 @@ export function DesktopPage() {
 
     return () => {
       cancelled = true;
+      sinkReadyRef.current = false;
       cleanupGraph();
     };
     // outputVolume, outputMuted, and selectedSinkId are synced via dedicated effects below
@@ -606,10 +701,16 @@ export function DesktopPage() {
     }
 
     let cancelled = false;
+    sinkReadyRef.current = false;
+    audioEl.muted = true;
+    audioEl.volume = 0;
+    logAudioStage('syncEffect:before-setSinkId', targetSinkId, audioEl);
+
     void applyOutputSinkId(audioEl, targetSinkId).then(async (res) => {
       if (cancelled) return;
       if (!res.ok) {
         if (targetSinkId !== 'default') {
+          sinkReadyRef.current = false;
           if (gainNodeRef.current && gainCtxRef.current) {
             gainNodeRef.current.gain.setTargetAtTime(0, gainCtxRef.current.currentTime, 0.01);
           }
@@ -619,6 +720,7 @@ export function DesktopPage() {
           setSinkRoutingFailed(true);
           setSinkError(res.error || null);
           setAutoplayBlocked(false);
+          logAudioStage('syncEffect:setSinkId-failed', targetSinkId, audioEl);
         }
         return;
       }
@@ -626,6 +728,7 @@ export function DesktopPage() {
       setSinkRoutingFailed(false);
       setSinkError(null);
       if (audioEl.srcObject) {
+        sinkReadyRef.current = true;
         const currentMuted = outputMutedRef.current;
         const currentVolume = outputVolumeRef.current;
         if (gainNodeRef.current && gainCtxRef.current) {
@@ -634,7 +737,7 @@ export function DesktopPage() {
             gainCtxRef.current.currentTime,
             0.01
           );
-          audioEl.volume = 1;
+          audioEl.volume = currentMuted ? 0 : 1;
         } else {
           audioEl.volume = currentMuted ? 0 : Math.min(1, currentVolume);
         }
@@ -649,17 +752,26 @@ export function DesktopPage() {
           }
         }
       }
+      logAudioStage('syncEffect:after-setSinkId', targetSinkId, audioEl);
     });
 
     return () => {
       cancelled = true;
     };
-  }, [selectedSinkId, remoteStream, activePlaybackStream, session?.sessionId, sinkCompat.supported]);
+  }, [
+    selectedSinkId,
+    remoteStream,
+    activePlaybackStream,
+    session?.sessionId,
+    sinkCompat.supported,
+    logAudioStage,
+  ]);
 
   // Smooth volume / mute updates without rebuilding audio graph
   useEffect(() => {
     const audioEl = audioElRef.current;
-    const effectiveMuted = outputMuted || sinkRoutingBlocked;
+    const sinkNotReady = !sinkReadyRef.current;
+    const effectiveMuted = outputMuted || sinkRoutingBlocked || sinkNotReady;
     if (gainNodeRef.current && gainCtxRef.current) {
       gainNodeRef.current.gain.setTargetAtTime(
         effectiveMuted ? 0 : outputVolume,
@@ -672,19 +784,26 @@ export function DesktopPage() {
     }
     if (audioEl) {
       audioEl.muted = effectiveMuted;
-      if (!gainNodeRef.current) {
-        audioEl.volume = effectiveMuted ? 0 : Math.min(1, outputVolume);
+      if (sinkNotReady || effectiveMuted) {
+        audioEl.volume = 0;
+      } else if (!gainNodeRef.current) {
+        audioEl.volume = Math.min(1, outputVolume);
+      } else {
+        audioEl.volume = 1;
       }
     }
   }, [outputMuted, outputVolume, sinkRoutingBlocked]);
 
-  // Switch output sink dynamically with strict speaker-leak guard
+  // Switch output sink dynamically with strict speaker-leak guard and clean sink rebind
   const handleSelectSink = async (sinkId: string) => {
     userSelectedSinkRef.current = true;
     selectedSinkIdRef.current = sinkId;
     setSelectedSinkId(sinkId);
     setAutoCableNotice(false);
+    setSinkRoutingFailed(false);
     setSinkError(null);
+    sinkReadyRef.current = false;
+
     const audioEl = audioElRef.current;
     if (!audioEl || !sinkCompat.supported) {
       if (audioEl) {
@@ -694,9 +813,17 @@ export function DesktopPage() {
       }
       return;
     }
-    const res = await applyOutputSinkId(audioEl, sinkId);
-    if (!res.ok) {
-      if (sinkId !== 'default') {
+
+    const prevStream = audioEl.srcObject ?? gainDestRef.current?.stream ?? activePlaybackStream;
+    audioEl.muted = true;
+    audioEl.volume = 0;
+    audioEl.pause();
+
+    if (sinkId !== 'default') {
+      audioEl.srcObject = null;
+      logAudioStage('handleSelectSink:before-setSinkId', sinkId, audioEl);
+      const res = await applyOutputSinkId(audioEl, sinkId);
+      if (!res.ok) {
         if (gainNodeRef.current && gainCtxRef.current) {
           gainNodeRef.current.gain.setTargetAtTime(0, gainCtxRef.current.currentTime, 0.01);
         }
@@ -706,21 +833,44 @@ export function DesktopPage() {
         setSinkRoutingFailed(true);
         setSinkError(res.error || null);
         setAutoplayBlocked(false);
+        logAudioStage('handleSelectSink:setSinkId-failed', sinkId, audioEl);
         return;
       }
+      if (prevStream) {
+        audioEl.srcObject = prevStream;
+      }
+      sinkReadyRef.current = Boolean(prevStream);
+      logAudioStage('handleSelectSink:after-rebind', sinkId, audioEl);
+    } else {
+      logAudioStage('handleSelectSink:before-setSinkId', sinkId, audioEl);
+      await applyOutputSinkId(audioEl, sinkId);
+      sinkReadyRef.current = Boolean(audioEl.srcObject);
+      logAudioStage('handleSelectSink:after-default', sinkId, audioEl);
     }
+
     setSinkRoutingFailed(false);
-    audioEl.muted = outputMuted;
-    if (!gainNodeRef.current) {
-      audioEl.volume = outputMuted ? 0 : Math.min(1, outputVolume);
+    setSinkError(null);
+    const currentMuted = outputMutedRef.current;
+    const currentVolume = outputVolumeRef.current;
+    if (gainNodeRef.current && gainCtxRef.current) {
+      gainNodeRef.current.gain.setTargetAtTime(
+        currentMuted ? 0 : currentVolume,
+        gainCtxRef.current.currentTime,
+        0.01
+      );
+      audioEl.volume = currentMuted ? 0 : 1;
+    } else {
+      audioEl.volume = currentMuted ? 0 : Math.min(1, currentVolume);
     }
-    if (activePlaybackStream && audioEl.paused) {
+    audioEl.muted = currentMuted;
+    if (activePlaybackStream && audioEl.srcObject && audioEl.paused) {
       try {
         await audioEl.play();
         setAutoplayBlocked(false);
       } catch {
         setAutoplayBlocked(true);
       }
+      logAudioStage('handleSelectSink:after-play', sinkId, audioEl);
     }
   };
 
@@ -732,14 +882,34 @@ export function DesktopPage() {
         await gainCtxRef.current.resume();
       }
       if (audioElRef.current) {
+        const audioEl = audioElRef.current;
         const targetSinkId = selectedSinkIdRef.current || 'default';
-        const res = await applyOutputSinkId(audioElRef.current, targetSinkId);
+        sinkReadyRef.current = false;
+        audioEl.muted = true;
+        audioEl.volume = 0;
+        const res = await applyOutputSinkId(audioEl, targetSinkId);
         if (!res.ok && targetSinkId !== 'default') {
           setSinkRoutingFailed(true);
           setSinkError(res.error || null);
+          logAudioStage('handleResumePlayback:setSinkId-failed', targetSinkId, audioEl);
           return;
         }
-        await audioElRef.current.play();
+        sinkReadyRef.current = Boolean(audioEl.srcObject);
+        const currentMuted = outputMutedRef.current;
+        const currentVolume = outputVolumeRef.current;
+        if (gainNodeRef.current && gainCtxRef.current) {
+          gainNodeRef.current.gain.setTargetAtTime(
+            currentMuted ? 0 : currentVolume,
+            gainCtxRef.current.currentTime,
+            0.01
+          );
+          audioEl.volume = currentMuted ? 0 : 1;
+        } else {
+          audioEl.volume = currentMuted ? 0 : Math.min(1, currentVolume);
+        }
+        audioEl.muted = currentMuted;
+        await audioEl.play();
+        logAudioStage('handleResumePlayback:after-play', targetSinkId, audioEl);
       }
       setAutoplayBlocked(false);
     } catch (err) {
