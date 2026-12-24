@@ -196,6 +196,7 @@ const COPY = {
     mobileInvalidTitle: 'Cannot join session',
     mobileExpiredTitle: 'Session expired',
     mobileOccupiedTitle: 'Another phone is connected',
+    mobileOccupiedText: 'Another mobile microphone is already connected to this session.',
     mobileEndedTitle: 'Session ended',
     mobileDisconnectedTitle: 'Disconnected',
     mobileDisconnectedText:
@@ -399,6 +400,7 @@ const COPY = {
     mobileInvalidTitle: 'تعذّر الانضمام للجلسة',
     mobileExpiredTitle: 'انتهت صلاحية الجلسة',
     mobileOccupiedTitle: 'يوجد هاتف آخر متصل',
+    mobileOccupiedText: 'يوجد ميكروفون هاتف آخر متصل بهذه الجلسة بالفعل.',
     mobileEndedTitle: 'انتهت الجلسة',
     mobileDisconnectedTitle: 'تم فصل الاتصال',
     mobileDisconnectedText: 'تم إيقاف المايك. امسح رمز QR من الكمبيوتر للاتصال مجدداً.',

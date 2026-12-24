@@ -802,7 +802,7 @@ export function MobilePage({ sessionId, token, isTestMode = false }: MobilePageP
                       : t.mobileInvalidTitle}
               </h1>
               <p className="text-xs text-[#525B63] dark:text-[#94A3B8] leading-relaxed">
-                {errorMsg}
+                {errorCode === 'OCCUPIED' ? t.mobileOccupiedText : errorMsg}
               </p>
             </div>
           </div>

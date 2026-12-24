@@ -14,7 +14,7 @@ export function getSinkIdCompatibility(): SinkCompatibilityInfo {
     return { supported: false, reason: 'Browser environment unavailable.' };
   }
   const probe = document.createElement('audio') as SinkCapableAudioElement;
-  if (typeof probe.setSinkId !== 'function') {
+  if (!('setSinkId' in probe) || typeof probe.setSinkId !== 'function') {
     return {
       supported: false,
       reason:
@@ -22,6 +22,31 @@ export function getSinkIdCompatibility(): SinkCompatibilityInfo {
     };
   }
   return { supported: true };
+}
+
+export function normalizeSinkId(sinkId: string): string {
+  return !sinkId || sinkId === 'default' ? '' : sinkId;
+}
+
+export function getCurrentAudioSinkId(element: HTMLAudioElement | null): string {
+  if (!element) return '';
+  const sinkEl = element as SinkCapableAudioElement;
+  return typeof sinkEl.sinkId === 'string' ? sinkEl.sinkId : '';
+}
+
+export function isStandardCableInput(label: string): boolean {
+  return /cable input/i.test(label) && !/16ch/i.test(label);
+}
+
+export function isCableIn16ch(label: string): boolean {
+  return /cable in 16ch/i.test(label);
+}
+
+export function filterAudioOutputDevices(devices: MediaDeviceInfo[]): MediaDeviceInfo[] {
+  const outputs = devices.filter((d) => d.kind === 'audiooutput');
+  const hasStandardCable = outputs.some((d) => isStandardCableInput(d.label || ''));
+  if (!hasStandardCable) return outputs;
+  return outputs.filter((d) => !isCableIn16ch(d.label || ''));
 }
 
 export async function applyOutputSinkId(
@@ -32,14 +57,15 @@ export async function applyOutputSinkId(
     return { ok: false, error: 'Audio output element is not ready.' };
   }
   const sinkEl = element as SinkCapableAudioElement;
-  if (typeof sinkEl.setSinkId !== 'function') {
+  if (!('setSinkId' in sinkEl) || typeof sinkEl.setSinkId !== 'function') {
     return {
       ok: false,
       error: 'Output device selection is not supported in this browser.',
     };
   }
+  const targetSinkId = normalizeSinkId(sinkId);
   try {
-    await sinkEl.setSinkId(sinkId);
+    await sinkEl.setSinkId(targetSinkId);
     return { ok: true };
   } catch (err) {
     const message =
