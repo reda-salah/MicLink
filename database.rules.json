@@ -1,0 +1,242 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+    "rooms": {
+      ".read": false,
+      ".write": false,
+      "$roomId": {
+        ".read": "$roomId.matches(/^[A-Z0-9]{4,32}$/)",
+        ".write": "$roomId.matches(/^[A-Z0-9]{4,32}$/)",
+        ".validate": "newData.hasChildren(['meta'])",
+        "meta": {
+          ".validate": "newData.hasChildren(['mobileToken', 'createdAt', 'expiresAt', 'ttlMinutes', 'ended'])",
+          "mobileToken": {
+            ".validate": "newData.isString() && newData.val().length >= 16 && newData.val().length <= 128"
+          },
+          "createdAt": {
+            ".validate": "newData.isNumber()"
+          },
+          "expiresAt": {
+            ".validate": "newData.isNumber() && newData.val() > newData.parent().child('createdAt').val() && newData.val() <= now + 14460000"
+          },
+          "ttlMinutes": {
+            ".validate": "newData.isNumber() && newData.val() >= 5 && newData.val() <= 240"
+          },
+          "ended": {
+            ".validate": "newData.isBoolean()"
+          },
+          "endedReason": {
+            ".validate": "newData.val() === null || (newData.isString() && newData.val().length <= 256)"
+          },
+          "$other": {
+            ".validate": false
+          }
+        },
+        "desktop": {
+          ".validate": "newData.hasChildren(['online', 'updatedAt'])",
+          "online": {
+            ".validate": "newData.isBoolean()"
+          },
+          "updatedAt": {
+            ".validate": "newData.isNumber()"
+          },
+          "$other": {
+            ".validate": false
+          }
+        },
+        "mobile": {
+          ".write": "$roomId.matches(/^[A-Z0-9]{4,32}$/) && (!newData.exists() || !data.exists() || !data.child('online').val() || newData.child('clientId').val() === data.child('clientId').val())",
+          ".validate": "newData.hasChildren(['online', 'token', 'clientId', 'updatedAt'])",
+          "online": {
+            ".validate": "newData.isBoolean()"
+          },
+          "token": {
+            ".validate": "newData.isString() && newData.val() === root.child('rooms').child($roomId).child('meta/mobileToken').val()"
+          },
+          "clientId": {
+            ".validate": "newData.isString() && newData.val().length >= 8 && newData.val().length <= 64"
+          },
+          "device": {
+            ".validate": "newData.val() === null || newData.hasChildren(['name', 'platform', 'browser'])",
+            "name": {
+              ".validate": "newData.isString() && newData.val().length <= 64"
+            },
+            "platform": {
+              ".validate": "newData.isString() && newData.val().length <= 32"
+            },
+            "browser": {
+              ".validate": "newData.isString() && newData.val().length <= 32"
+            },
+            "isSimulated": {
+              ".validate": "newData.isBoolean()"
+            },
+            "$other": {
+              ".validate": false
+            }
+          },
+          "audioState": {
+            ".validate": "newData.val() === null || newData.hasChildren(['muted'])",
+            "muted": {
+              ".validate": "newData.isBoolean()"
+            },
+            "isTestTone": {
+              ".validate": "newData.isBoolean()"
+            },
+            "inputGainSupported": {
+              ".validate": "newData.isBoolean()"
+            },
+            "constraints": {
+              ".validate": "newData.val() === null || newData.hasChildren([])",
+              "sampleRate": {
+                ".validate": "newData.isNumber()"
+              },
+              "channelCount": {
+                ".validate": "newData.isNumber()"
+              },
+              "echoCancellation": {
+                ".validate": "newData.isBoolean()"
+              },
+              "noiseSuppression": {
+                ".validate": "newData.isBoolean()"
+              },
+              "autoGainControl": {
+                ".validate": "newData.isBoolean()"
+              },
+              "deviceLabel": {
+                ".validate": "newData.isString() && newData.val().length <= 256"
+              },
+              "latencyMs": {
+                ".validate": "newData.isNumber()"
+              },
+              "$other": {
+                ".validate": false
+              }
+            },
+            "$other": {
+              ".validate": false
+            }
+          },
+          "updatedAt": {
+            ".validate": "newData.isNumber()"
+          },
+          "$other": {
+            ".validate": false
+          }
+        },
+        "offer": {
+          ".validate": "newData.hasChildren(['sdp', 'at'])",
+          "sdp": {
+            ".validate": "newData.hasChildren(['type', 'sdp'])",
+            "type": {
+              ".validate": "newData.val() === 'offer'"
+            },
+            "sdp": {
+              ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 65536"
+            },
+            "$other": {
+              ".validate": false
+            }
+          },
+          "at": {
+            ".validate": "newData.isNumber()"
+          },
+          "$other": {
+            ".validate": false
+          }
+        },
+        "answer": {
+          ".validate": "newData.hasChildren(['sdp', 'at'])",
+          "sdp": {
+            ".validate": "newData.hasChildren(['type', 'sdp'])",
+            "type": {
+              ".validate": "newData.val() === 'answer'"
+            },
+            "sdp": {
+              ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 65536"
+            },
+            "$other": {
+              ".validate": false
+            }
+          },
+          "at": {
+            ".validate": "newData.isNumber()"
+          },
+          "$other": {
+            ".validate": false
+          }
+        },
+        "requestOfferAt": {
+          ".validate": "newData.isNumber()"
+        },
+        "kickedAt": {
+          ".validate": "newData.isNumber()"
+        },
+        "audioSettings": {
+          ".validate": "newData.hasChildren(['noiseSuppression', 'echoCancellation', 'autoGainControl', 'inputGain', 'preferOpusLowLatency'])",
+          "noiseSuppression": {
+            ".validate": "newData.isBoolean()"
+          },
+          "echoCancellation": {
+            ".validate": "newData.isBoolean()"
+          },
+          "autoGainControl": {
+            ".validate": "newData.isBoolean()"
+          },
+          "inputGain": {
+            ".validate": "newData.isNumber() && newData.val() >= 0.2 && newData.val() <= 2.0"
+          },
+          "preferOpusLowLatency": {
+            ".validate": "newData.isBoolean()"
+          },
+          "$other": {
+            ".validate": false
+          }
+        },
+        "desktopCandidates": {
+          "$candidateId": {
+            ".validate": "newData.hasChildren(['candidate'])",
+            "candidate": {
+              ".validate": "newData.isString() && newData.val().length <= 2048"
+            },
+            "sdpMid": {
+              ".validate": "newData.val() === null || (newData.isString() && newData.val().length <= 64)"
+            },
+            "sdpMLineIndex": {
+              ".validate": "newData.val() === null || newData.isNumber()"
+            },
+            "usernameFragment": {
+              ".validate": "newData.val() === null || (newData.isString() && newData.val().length <= 128)"
+            },
+            "$other": {
+              ".validate": false
+            }
+          }
+        },
+        "mobileCandidates": {
+          "$candidateId": {
+            ".validate": "newData.hasChildren(['candidate'])",
+            "candidate": {
+              ".validate": "newData.isString() && newData.val().length <= 2048"
+            },
+            "sdpMid": {
+              ".validate": "newData.val() === null || (newData.isString() && newData.val().length <= 64)"
+            },
+            "sdpMLineIndex": {
+              ".validate": "newData.val() === null || newData.isNumber()"
+            },
+            "usernameFragment": {
+              ".validate": "newData.val() === null || (newData.isString() && newData.val().length <= 128)"
+            },
+            "$other": {
+              ".validate": false
+            }
+          }
+        },
+        "$other": {
+          ".validate": false
+        }
+      }
+    }
+  }
+}

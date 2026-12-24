@@ -156,6 +156,8 @@ export function DesktopPage() {
   const [autoCableNeedsLabels, setAutoCableNeedsLabels] = useState(false);
   const [autoCableNotice, setAutoCableNotice] = useState(false);
   const [unlockingLabels, setUnlockingLabels] = useState(false);
+  const [micPermissionGranted, setMicPermissionGranted] = useState(false);
+  const [micPermissionDenied, setMicPermissionDenied] = useState(false);
   const [sinkRoutingFailed, setSinkRoutingFailed] = useState(false);
   const sinkCompat = useMemo(() => getSinkIdCompatibility(), []);
   const sinkRoutingBlocked = !sinkCompat.supported || sinkRoutingFailed;
@@ -222,6 +224,16 @@ export function DesktopPage() {
   );
 
   const vbCableDetected = Boolean(virtualMicOutputDevice);
+
+  const deviceLabelsHidden = useMemo(() => {
+    if (vbCableDetected) return false;
+    const nonDefault = outputDevices.filter((d) => d.deviceId && d.deviceId !== 'default');
+    const hasAnyLabel = (nonDefault.length > 0 ? nonDefault : outputDevices).some((d) =>
+      Boolean((d.label || '').trim())
+    );
+    if (hasAnyLabel || micPermissionGranted) return false;
+    return typeof navigator !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia);
+  }, [outputDevices, vbCableDetected, micPermissionGranted]);
 
   // Initial diagnostics fetch
   useEffect(() => {
@@ -344,7 +356,15 @@ export function DesktopPage() {
     let stream: MediaStream | null = null;
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch {
+      setMicPermissionGranted(true);
+      setMicPermissionDenied(false);
+    } catch (err) {
+      if (
+        err instanceof DOMException &&
+        (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')
+      ) {
+        setMicPermissionDenied(true);
+      }
       setSinkError(null);
     } finally {
       if (stream) {
@@ -1738,15 +1758,35 @@ export function DesktopPage() {
                       className={
                         vbCableDetected
                           ? 'text-[#15803D] dark:text-[#22C55E] font-medium'
-                          : 'text-[#B45309] dark:text-[#D97706] font-medium'
+                          : deviceLabelsHidden
+                            ? micPermissionDenied
+                              ? 'text-[#B91C1C] dark:text-[#FCA5A5] font-medium'
+                              : 'text-[#525B63] dark:text-[#CBD5E1] font-medium'
+                            : 'text-[#B45309] dark:text-[#D97706] font-medium'
                       }
                     >
-                      {vbCableDetected ? t.vbDetected : t.vbMissing}
+                      {vbCableDetected
+                        ? t.vbDetected
+                        : deviceLabelsHidden
+                          ? micPermissionDenied
+                            ? t.vbPermissionDenied
+                            : t.vbPermissionNeeded
+                          : t.vbMissing}
                     </span>
                   </div>
 
                   <div className="flex items-center gap-3">
-                    {!vbCableDetected && (
+                    {!vbCableDetected && deviceLabelsHidden && (
+                      <button
+                        type="button"
+                        onClick={() => void handleUnlockLabelsForAutoCable()}
+                        disabled={unlockingLabels}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#16A34A] hover:bg-[#15803D] text-white dark:bg-[#22C55E] dark:hover:bg-[#16A34A] dark:text-[#05140A] font-semibold transition-colors whitespace-nowrap cursor-pointer disabled:opacity-60"
+                      >
+                        {t.autoCableUnlockBtn}
+                      </button>
+                    )}
+                    {!vbCableDetected && !deviceLabelsHidden && (
                       <a
                         href="https://vb-audio.com/Cable/"
                         target="_blank"

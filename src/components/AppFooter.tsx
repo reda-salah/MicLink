@@ -39,7 +39,7 @@ export function AppFooter({ variant = 'desktop' }: AppFooterProps) {
                 v1.0.0
               </span>
             </div>
-            <p className="text-[#64748B]">Peer-to-peer audio • No server storage</p>
+            <p className="text-[#64748B]">Peer-to-peer audio • No audio stored</p>
           </div>
 
           <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
@@ -95,7 +95,7 @@ export function AppFooter({ variant = 'desktop' }: AppFooterProps) {
               v1.0.0
             </span>
           </div>
-          <p className="text-[#64748B]">Peer-to-peer audio • No server storage</p>
+          <p className="text-[#64748B]">Peer-to-peer audio • No audio stored</p>
         </div>
 
         {/* Right side: Links + subtle WhatsApp collaboration pill */}
