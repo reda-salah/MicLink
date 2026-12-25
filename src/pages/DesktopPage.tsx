@@ -45,6 +45,17 @@ import {
   preferOpusInSdp,
   type SyntheticTestStreamHandle,
 } from '../lib/audioUtils.ts';
+import {
+  ECHO_GATE_PRESETS,
+  applyNoiseGateParams,
+  clampCalibrationThreshold,
+  clampGateThreshold,
+  createNoiseGateNode,
+  disposeNoiseGateNode,
+  resolveGateParams,
+  type EchoGateMode,
+  type NoiseGateStatus,
+} from '../lib/noiseGate.ts';
 import { SignalingClient, type SignalingStatus } from '../lib/signalingClient.ts';
 import { WebRTCStatsMonitor } from '../lib/webrtcStats.ts';
 import type {
@@ -62,8 +73,8 @@ type DesktopTab = 'session' | 'guide';
 
 const INITIAL_PROCESSING: AudioProcessingSettings = {
   noiseSuppression: true,
-  echoCancellation: true,
-  autoGainControl: true,
+  echoCancellation: false,
+  autoGainControl: false,
   inputGain: 1.0,
   preferOpusLowLatency: true,
 };
@@ -88,6 +99,12 @@ interface StoredAudioPrefs {
   userSelectedSink?: boolean;
   outputVolume?: number;
   processing?: Partial<AudioProcessingSettings>;
+  echoGateMode?: EchoGateMode;
+  echoGateThresholdDb?: number;
+}
+
+function isValidEchoGateMode(value: unknown): value is EchoGateMode {
+  return value === 'off' || value === 'light' || value === 'medium' || value === 'strong';
 }
 
 type SinkCapableAudioContext = AudioContext & {
@@ -165,6 +182,17 @@ export function DesktopPage() {
         : INITIAL_PROCESSING.inputGain,
   }));
 
+  const [echoGateMode, setEchoGateMode] = useState<EchoGateMode>(() =>
+    isValidEchoGateMode(initialPrefs.echoGateMode) ? initialPrefs.echoGateMode : 'off'
+  );
+  const [echoGateThresholdDb, setEchoGateThresholdDb] = useState<number>(() =>
+    typeof initialPrefs.echoGateThresholdDb === 'number'
+      ? clampGateThreshold(initialPrefs.echoGateThresholdDb)
+      : ECHO_GATE_PRESETS.medium.thresholdDb
+  );
+  const [gateStatus, setGateStatus] = useState<NoiseGateStatus>({ open: true, levelDb: -60 });
+  const [calibrating, setCalibrating] = useState(false);
+
   const [outputDevices, setOutputDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedSinkId, setSelectedSinkId] = useState<string>(() =>
     typeof initialPrefs.selectedSinkId === 'string' && initialPrefs.selectedSinkId.length > 0
@@ -218,6 +246,12 @@ export function DesktopPage() {
   const gainNodeRef = useRef<GainNode | null>(null);
   const gainDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const gainSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const gateNodeRef = useRef<AudioWorkletNode | null>(null);
+  const echoGateModeRef = useRef<EchoGateMode>(echoGateMode);
+  const echoGateThresholdRef = useRef<number>(echoGateThresholdDb);
+  const calibratingRef = useRef(false);
+  const calibrationPeakRef = useRef(-60);
+  const calibrationTimerRef = useRef<number | null>(null);
   const processingRef = useRef(processing);
   const iceConfigRef = useRef(iceConfig);
   const autoCablePendingRef = useRef(autoCablePending);
@@ -240,6 +274,8 @@ export function DesktopPage() {
   selectedSinkIdRef.current = selectedSinkId;
   outputMutedRef.current = outputMuted;
   outputVolumeRef.current = outputVolume;
+  echoGateModeRef.current = echoGateMode;
+  echoGateThresholdRef.current = echoGateThresholdDb;
 
   const activePlaybackStream = testRunning ? testStream : remoteStream;
   const needsGainBoost = outputVolume > 1.01;
@@ -312,12 +348,115 @@ export function DesktopPage() {
         userSelectedSink: userSelectedSinkRef.current,
         outputVolume,
         processing,
+        echoGateMode,
+        echoGateThresholdDb,
       };
       window.localStorage.setItem(AUDIO_PREFS_STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Ignore storage quota or private-mode errors
     }
-  }, [selectedSinkId, outputVolume, processing]);
+  }, [selectedSinkId, outputVolume, processing, echoGateMode, echoGateThresholdDb]);
+
+  const handleGateStatus = useCallback((status: NoiseGateStatus) => {
+    if (calibratingRef.current) {
+      calibrationPeakRef.current = Math.max(calibrationPeakRef.current, status.levelDb);
+    }
+    if (echoGateModeRef.current !== 'off' || calibratingRef.current) {
+      setGateStatus(status);
+    }
+  }, []);
+
+  const attachNoiseGate = useCallback(
+    (
+      ctx: AudioContext,
+      src: MediaStreamAudioSourceNode,
+      gain: GainNode,
+      isCancelled: () => boolean
+    ) => {
+      disposeNoiseGateNode(gateNodeRef.current);
+      gateNodeRef.current = null;
+      const initialParams = resolveGateParams(
+        echoGateModeRef.current,
+        echoGateThresholdRef.current
+      );
+      void createNoiseGateNode(ctx, initialParams, handleGateStatus).then((gateNode) => {
+        if (!gateNode) return;
+        if (
+          isCancelled() ||
+          gainCtxRef.current !== ctx ||
+          gainSourceRef.current !== src ||
+          gainNodeRef.current !== gain
+        ) {
+          disposeNoiseGateNode(gateNode);
+          return;
+        }
+        try {
+          applyNoiseGateParams(
+            gateNode,
+            ctx,
+            resolveGateParams(echoGateModeRef.current, echoGateThresholdRef.current)
+          );
+          src.connect(gateNode);
+          gateNode.connect(gain);
+          src.disconnect(gain);
+          gateNodeRef.current = gateNode;
+        } catch {
+          disposeNoiseGateNode(gateNode);
+        }
+      });
+    },
+    [handleGateStatus]
+  );
+
+  // Sync live noise gate parameters without rebuilding the AudioContext graph
+  useEffect(() => {
+    applyNoiseGateParams(
+      gateNodeRef.current,
+      gainCtxRef.current,
+      resolveGateParams(echoGateMode, echoGateThresholdDb)
+    );
+  }, [echoGateMode, echoGateThresholdDb]);
+
+  // Clear pending echo calibration timer on unmount
+  useEffect(() => {
+    return () => {
+      if (calibrationTimerRef.current !== null) {
+        window.clearTimeout(calibrationTimerRef.current);
+        calibrationTimerRef.current = null;
+      }
+      calibratingRef.current = false;
+    };
+  }, []);
+
+  const handleSelectEchoGateMode = useCallback((mode: EchoGateMode) => {
+    setEchoGateMode(mode);
+    if (mode === 'off') {
+      if (calibrationTimerRef.current !== null) {
+        window.clearTimeout(calibrationTimerRef.current);
+        calibrationTimerRef.current = null;
+      }
+      calibratingRef.current = false;
+      setCalibrating(false);
+    } else {
+      setEchoGateThresholdDb(ECHO_GATE_PRESETS[mode].thresholdDb);
+    }
+  }, []);
+
+  const handleStartEchoCalibration = useCallback(() => {
+    if (!activePlaybackStream || echoGateModeRef.current === 'off') return;
+    if (calibrationTimerRef.current !== null) {
+      window.clearTimeout(calibrationTimerRef.current);
+    }
+    calibrationPeakRef.current = -60;
+    calibratingRef.current = true;
+    setCalibrating(true);
+    calibrationTimerRef.current = window.setTimeout(() => {
+      calibrationTimerRef.current = null;
+      calibratingRef.current = false;
+      setCalibrating(false);
+      setEchoGateThresholdDb(clampCalibrationThreshold(calibrationPeakRef.current));
+    }, 2000);
+  }, [activePlaybackStream]);
 
   // Enumerate output audio devices and auto-route inside Desktop Companion
   const refreshOutputDevices = useCallback(async () => {
@@ -531,6 +670,10 @@ export function DesktopPage() {
     const audioEl = audioElRef.current;
 
     const cleanupGraph = () => {
+      if (gateNodeRef.current) {
+        disposeNoiseGateNode(gateNodeRef.current);
+        gateNodeRef.current = null;
+      }
       if (gainSourceRef.current) {
         try {
           gainSourceRef.current.disconnect();
@@ -677,6 +820,7 @@ export function DesktopPage() {
           ctx.currentTime,
           0.01
         );
+        attachNoiseGate(ctx, src, gain, () => cancelled);
         return;
       }
 
@@ -969,6 +1113,11 @@ export function DesktopPage() {
         }
 
         let targetCtx: SinkCapableAudioContext = currentCtx;
+        let recreatedGraph: {
+          ctx: SinkCapableAudioContext;
+          src: MediaStreamAudioSourceNode;
+          gain: GainNode;
+        } | null = null;
         try {
           if (typeof currentCtx.setSinkId === 'function') {
             await currentCtx.setSinkId(normalizedTarget);
@@ -991,6 +1140,10 @@ export function DesktopPage() {
           }
 
           try {
+            if (gateNodeRef.current) {
+              disposeNoiseGateNode(gateNodeRef.current);
+              gateNodeRef.current = null;
+            }
             if (gainSourceRef.current) {
               try {
                 gainSourceRef.current.disconnect();
@@ -1021,6 +1174,7 @@ export function DesktopPage() {
             gainSourceRef.current = src;
             gainNodeRef.current = gain;
             gainDestRef.current = null;
+            recreatedGraph = { ctx: targetCtx, src, gain };
 
             if (typeof targetCtx.setSinkId === 'function') {
               await targetCtx.setSinkId(normalizedTarget);
@@ -1054,6 +1208,10 @@ export function DesktopPage() {
             targetCtx.currentTime,
             0.01
           );
+        }
+        if (recreatedGraph) {
+          const graph = recreatedGraph;
+          attachNoiseGate(graph.ctx, graph.src, graph.gain, () => gainCtxRef.current !== graph.ctx);
         }
         return;
       }
@@ -2657,6 +2815,114 @@ export function DesktopPage() {
                           />
                         </div>
                       </div>
+                    </div>
+
+                    {/* Speaker echo gate (AudioWorklet, desktop output path) */}
+                    <div className="space-y-3 pt-4 border-t border-[#E5E2DA] dark:border-[#1E2226]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="space-y-0.5">
+                          <h3 className="text-xs font-medium text-[#171B1E] dark:text-[#E2E8F0]">
+                            {t.echoGateTitle}
+                          </h3>
+                          <p className="text-xs text-[#525B63] dark:text-[#94A3B8]">
+                            {t.echoGateDesc}
+                          </p>
+                        </div>
+                        {echoGateMode !== 'off' && (
+                          <div className="flex items-center gap-2 text-[11px] font-mono tabular-nums text-[#525B63] dark:text-[#94A3B8]">
+                            <span
+                              className={`inline-block h-2 w-2 rounded-full ${
+                                gateStatus.open
+                                  ? 'bg-[#16A34A] dark:bg-[#22C55E]'
+                                  : 'bg-[#94A3B8] dark:bg-[#475569]'
+                              }`}
+                            />
+                            <span>{gateStatus.open ? t.echoGateOpen : t.echoGateClosed}</span>
+                            <span dir="ltr" className="text-[#171B1E] dark:text-[#F1F5F9]">
+                              {Math.max(-60, Math.round(gateStatus.levelDb))} dB
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      <div
+                        role="group"
+                        aria-label={t.echoGateTitle}
+                        className="inline-flex flex-wrap rounded border border-[#D8D4CB] dark:border-[#2C3136] overflow-hidden"
+                      >
+                        {(
+                          [
+                            { id: 'off', label: t.echoGateOff },
+                            { id: 'light', label: t.echoGateLight },
+                            { id: 'medium', label: t.echoGateMedium },
+                            { id: 'strong', label: t.echoGateStrong },
+                          ] as const
+                        ).map((opt) => {
+                          const active = echoGateMode === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => handleSelectEchoGateMode(opt.id)}
+                              className={`px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
+                                active
+                                  ? 'bg-[#16A34A] text-white dark:bg-[#22C55E] dark:text-[#0B0E11]'
+                                  : 'bg-transparent text-[#525B63] dark:text-[#94A3B8] hover:bg-[#ECEAE3] dark:hover:bg-[#1E2226]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {echoGateMode !== 'off' && (
+                        <div className="space-y-3 pt-1 max-w-md">
+                          <div className="space-y-2">
+                            <div className="flex items-center justify-between text-xs">
+                              <label
+                                htmlFor="echo-gate-threshold"
+                                className="text-[#525B63] dark:text-[#94A3B8]"
+                              >
+                                {t.echoGateThreshold}
+                              </label>
+                              <span
+                                dir="ltr"
+                                className="font-mono tabular-nums text-[#171B1E] dark:text-[#F1F5F9]"
+                              >
+                                {echoGateThresholdDb} dB
+                              </span>
+                            </div>
+                            <input
+                              id="echo-gate-threshold"
+                              type="range"
+                              dir="ltr"
+                              min={-60}
+                              max={-15}
+                              step={1}
+                              value={echoGateThresholdDb}
+                              onChange={(e) =>
+                                setEchoGateThresholdDb(clampGateThreshold(Number(e.target.value)))
+                              }
+                              className="studio-slider w-full"
+                            />
+                          </div>
+
+                          <div className="space-y-1">
+                            <button
+                              type="button"
+                              disabled={calibrating || !activePlaybackStream}
+                              onClick={handleStartEchoCalibration}
+                              className="px-3 py-1.5 text-xs font-medium rounded border border-[#D8D4CB] dark:border-[#2C3136] text-[#171B1E] dark:text-[#F1F5F9] hover:bg-[#ECEAE3] dark:hover:bg-[#1E2226] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                            >
+                              {calibrating ? t.echoGateCalibrating : t.echoGateCalibrate}
+                            </button>
+                            <p className="text-[11px] text-[#64748B]">
+                              {t.echoGateCalibrateHint}
+                            </p>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
                 )}
