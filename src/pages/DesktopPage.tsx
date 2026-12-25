@@ -61,9 +61,9 @@ import type {
 type DesktopTab = 'session' | 'guide';
 
 const INITIAL_PROCESSING: AudioProcessingSettings = {
-  noiseSuppression: true,
-  echoCancellation: true,
-  autoGainControl: true,
+  noiseSuppression: false,
+  echoCancellation: false,
+  autoGainControl: false,
   inputGain: 1.0,
   preferOpusLowLatency: true,
 };
@@ -156,14 +156,29 @@ export function DesktopPage() {
   }); // 0..1.5
   const [autoplayBlocked, setAutoplayBlocked] = useState(false);
 
-  const [processing, setProcessing] = useState<AudioProcessingSettings>(() => ({
-    ...INITIAL_PROCESSING,
-    ...(initialPrefs.processing || {}),
-    inputGain:
-      typeof initialPrefs.processing?.inputGain === 'number'
-        ? Math.max(0.5, Math.min(2.0, initialPrefs.processing.inputGain))
-        : INITIAL_PROCESSING.inputGain,
-  }));
+  const [processing, setProcessing] = useState<AudioProcessingSettings>(() => {
+    const saved = initialPrefs.processing;
+    return {
+      ...INITIAL_PROCESSING,
+      ...(saved || {}),
+      noiseSuppression:
+        typeof saved?.noiseSuppression === 'boolean'
+          ? saved.noiseSuppression
+          : INITIAL_PROCESSING.noiseSuppression,
+      echoCancellation:
+        typeof saved?.echoCancellation === 'boolean'
+          ? saved.echoCancellation
+          : INITIAL_PROCESSING.echoCancellation,
+      autoGainControl:
+        typeof saved?.autoGainControl === 'boolean'
+          ? saved.autoGainControl
+          : INITIAL_PROCESSING.autoGainControl,
+      inputGain:
+        typeof saved?.inputGain === 'number'
+          ? Math.max(0.5, Math.min(2.0, saved.inputGain))
+          : INITIAL_PROCESSING.inputGain,
+    };
+  });
 
   const [outputDevices, setOutputDevices] = useState<MediaDeviceInfo[]>([]);
   const [selectedSinkId, setSelectedSinkId] = useState<string>(() =>

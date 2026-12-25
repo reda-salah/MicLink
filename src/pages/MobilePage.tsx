@@ -51,9 +51,9 @@ type MobileStage =
   | 'error';
 
 const DEFAULT_SETTINGS: AudioProcessingSettings = {
-  noiseSuppression: true,
-  echoCancellation: true,
-  autoGainControl: true,
+  noiseSuppression: false,
+  echoCancellation: false,
+  autoGainControl: false,
   inputGain: 1.0,
   preferOpusLowLatency: true,
 };
