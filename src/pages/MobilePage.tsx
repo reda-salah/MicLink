@@ -18,6 +18,7 @@ import {
   acquireWakeLock,
   createSyntheticTestStream,
   detectDeviceInfo,
+  formatCountdown,
   isWakeLockSupported,
   mapMicErrorMessage,
   preferOpusInSdp,
@@ -64,6 +65,8 @@ export function MobilePage({ sessionId, token, isTestMode = false }: MobilePageP
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [desktopOnline, setDesktopOnline] = useState(false);
   const [signalingStatus, setSignalingStatus] = useState<SignalingStatus>('idle');
+  const [expiresAt, setExpiresAt] = useState<string | null>(null);
+  const [countdownText, setCountdownText] = useState('—');
 
   const [muted, setMuted] = useState(false);
   const [settings, setSettings] = useState<AudioProcessingSettings>(DEFAULT_SETTINGS);
@@ -423,6 +426,7 @@ export function MobilePage({ sessionId, token, isTestMode = false }: MobilePageP
         }
 
         setDesktopOnline(validation.desktopConnected);
+        setExpiresAt(validation.expiresAt ?? null);
         setStage('ready');
 
         const client = new SignalingClient({
@@ -433,6 +437,9 @@ export function MobilePage({ sessionId, token, isTestMode = false }: MobilePageP
             switch (msg.type) {
               case 'session:state':
                 setDesktopOnline(msg.desktopConnected);
+                if (msg.expiresAt) {
+                  setExpiresAt(msg.expiresAt);
+                }
                 break;
               case 'peer:joined':
                 if (msg.role === 'desktop') setDesktopOnline(true);
@@ -463,6 +470,7 @@ export function MobilePage({ sessionId, token, isTestMode = false }: MobilePageP
                 closePeerConnectionRef.current();
                 stopMediaPipelineRef.current();
                 releaseWakeLockRef.current();
+                setExpiresAt(null);
                 setStage('invalid');
                 setErrorCode('ENDED');
                 setErrorMsg(msg.reason || 'This session was ended by the desktop host.');
@@ -471,6 +479,7 @@ export function MobilePage({ sessionId, token, isTestMode = false }: MobilePageP
                 closePeerConnectionRef.current();
                 stopMediaPipelineRef.current();
                 releaseWakeLockRef.current();
+                setExpiresAt(null);
                 setStage('invalid');
                 setErrorCode('EXPIRED');
                 setErrorMsg('This session has expired. Scan a new QR code on your PC.');
@@ -542,6 +551,42 @@ export function MobilePage({ sessionId, token, isTestMode = false }: MobilePageP
     }, 1000);
     return () => window.clearInterval(timer);
   }, [stage]);
+
+  // Warn before accidentally refreshing or leaving during an active session
+  const hasActiveSession =
+    stage === 'ready' ||
+    stage === 'requesting_mic' ||
+    stage === 'connecting' ||
+    stage === 'streaming';
+
+  useEffect(() => {
+    if (!hasActiveSession) return undefined;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [hasActiveSession]);
+
+  // Live session expiration countdown using desktop's authoritative expiresAt timestamp
+  const showCountdown =
+    Boolean(expiresAt) &&
+    (hasActiveSession || stage === 'error');
+
+  useEffect(() => {
+    if (!showCountdown || !expiresAt) {
+      setCountdownText('—');
+      return undefined;
+    }
+    setCountdownText(formatCountdown(expiresAt));
+    const timer = window.setInterval(() => {
+      setCountdownText(formatCountdown(expiresAt));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [showCountdown, expiresAt]);
 
   // Start capturing real microphone (or clearly labeled synthetic test sender)
   const startStreaming = async (overrideDeviceId?: string) => {
@@ -687,6 +732,7 @@ export function MobilePage({ sessionId, token, isTestMode = false }: MobilePageP
     stopMediaPipeline();
     releaseWakeLock();
     signalingRef.current?.close();
+    setExpiresAt(null);
     setStage('disconnected');
   };
 
@@ -890,6 +936,19 @@ export function MobilePage({ sessionId, token, isTestMode = false }: MobilePageP
                       ? t.mobileReady
                       : t.mobileWaitingPc}
               </span>
+              {showCountdown && countdownText !== '—' && (
+                <>
+                  <span
+                    className="hidden sm:inline text-[#C8C3B7] dark:text-[#334155]"
+                    aria-hidden="true"
+                  >
+                    ·
+                  </span>
+                  <span className="w-full sm:w-auto text-center font-mono tabular-nums text-[#525B63] dark:text-[#94A3B8]">
+                    {t.expiresIn} <span dir="ltr">{countdownText}</span>
+                  </span>
+                </>
+              )}
             </div>
 
             {/* Input microphone selector (hidden in test mode or single unlabeled) */}
